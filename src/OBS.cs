@@ -529,6 +529,13 @@ namespace omtplugin
         [DllImport(DLL_PATH)]
         public static extern void obs_source_output_audio(IntPtr source, ref obs_source_audio audio);
 
+        [DllImport(DLL_PATH)]
+        public static extern void obs_source_set_async_unbuffered(IntPtr source, [MarshalAs(UnmanagedType.I1)] bool unbuffered);
+
+        // libobs's own log: diagnostics land in OBS's log (Help > Log Files) as well as OMT's.
+        [DllImport(DLL_PATH, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        public static extern void blog(int log_level, string format, string arg);
+
         //Query source visibility (Preview / Showing state)
         [DllImport(DLL_PATH, CallingConvention = CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.I1)]

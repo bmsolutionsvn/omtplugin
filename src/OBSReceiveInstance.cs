@@ -36,10 +36,11 @@ namespace omtplugin
 {
     internal class OBSReceiveInstance : OBSSourceInstance
     {
-        private bool threadRunning = false;
+        private volatile bool threadRunning = false;
         private Thread? thread;
         private OMTReceive? receiver;
         private IntPtr hxReceiver = IntPtr.Zero;
+        private bool hxNv12 = false;  // the open HX receiver hands back the decoder's NV12 picture, not BGRA
         private string? address = null;
         private OMTQuality suggestedQuality = OMTQuality.Default;
         private bool previewMode = false;
@@ -60,6 +61,9 @@ namespace omtplugin
             this.receiver = null;
             this.thread = null;
             this.threadRunning = false;
+            // The worker thread already hands over only the freshest picture: buffered, OBS would hold up to 30
+            // frames by timestamp (0.5 s at 60 fps) and drop frames once that queue is full.
+            OBS.obs_source_set_async_unbuffered(source, true);
             UpdateSettings(settings);
         }
 
@@ -72,6 +76,9 @@ namespace omtplugin
                     threadRunning = true;
                     thread = new Thread(activeMode == NativeOmthx.ModeHx ? VideoProcHx : VideoProc);
                     thread.IsBackground = true;
+                    // A 4K picture must be decoded, converted and handed to OBS inside one frame time; at the normal
+                    // priority OBS's own render/browser threads starve this one and the picture falls behind.
+                    thread.Priority = ThreadPriority.AboveNormal;
                     thread.Start();
                     OMTLogging.Write("VideoProc.Started", "OMTSource");
                 }
@@ -85,7 +92,12 @@ namespace omtplugin
                 if (thread != null)
                 {
                     threadRunning = false;
-                    thread.Join(5000);
+                    bool joined = thread.Join(5000);
+                    if (!joined)
+                    {
+                        Log.Write("VideoProc.StopTimeout: worker still running after 5 s, leaving it", "OMTSource");
+                        return;  // keep the handle: nulling it would let StartThread add a second worker
+                    }
                     thread = null;
                     OMTLogging.Write("VideoProc.Stopped", "OMTSource");
                 }
@@ -102,12 +114,20 @@ namespace omtplugin
                     // The source says whether it sends Full or HX; the user does not choose. A source that does
                     // not answer in time is read as Full, the path that needs no native library.
                     // A receive loop that saw the mode change already knows it: no need to probe.
-                    int detected = switchMode >= 0 ? switchMode
-                                 : NativeOmthx.Available ? NativeOmthx.DetectMode(this.address) : NativeOmthx.ModeFull;
+                    int detected = switchMode >= 0 ? switchMode : NativeOmthx.ModeFull;
+                    bool known = false, alpha = false;
+                    if (switchMode < 0 && NativeOmthx.Available)
+                    {
+                        known = NativeOmthx.ProbeSource(this.address, 1500, out detected, out alpha);
+                    }
                     switchMode = -1;
                     if (detected == NativeOmthx.ModeHx)
                     {
-                        hxReceiver = NativeOmthx.ReceiverOpen(this.address, previewMode);
+                        // A source without alpha goes straight to OBS as NV12: no colour conversion here, and a
+                        // third of the bytes to copy. A source with alpha keeps BGRA so the matte survives.
+                        hxNv12 = known && !alpha;
+                        hxReceiver = hxNv12 ? NativeOmthx.ReceiverOpenNv12(this.address, previewMode)
+                                            : NativeOmthx.ReceiverOpen(this.address, previewMode);
                         if (hxReceiver == IntPtr.Zero)
                         {
                             OMTLogging.Write("OMT HX receiver failed: " + NativeOmthx.Error(), "OMTSource");
@@ -115,8 +135,8 @@ namespace omtplugin
                         }
                         // A source already running may be mid-GOP: ask for a keyframe so a picture arrives now.
                         NativeOmthx.ReceiverKeyframe(hxReceiver);
-                        OMTLogging.Write("New OMT HX Receiver: " + this.address + " (" +
-                                         NativeOmthx.ReceiverDecoder(hxReceiver) + ")", "OMTSource");
+                        Log.Write("New OMT HX Receiver: " + this.address + " (" + (hxNv12 ? "NV12" : "BGRA") +
+                                         ")", "OMTSource");
                     }
                     else
                     {
@@ -126,7 +146,7 @@ namespace omtplugin
                             preferred = OMTPreferredVideoFormat.P216;
                         }
                         receiver = new OMTReceive(this.address, OMTFrameType.Video | OMTFrameType.Audio, preferred, OMTReceiveFlags.None);
-                        OMTLogging.Write("New Receiver: " + this.address + "," + preferred.ToString(), "OMTSource");
+                        Log.Write("New Receiver: " + this.address + "," + preferred.ToString(), "OMTSource");
                     }
                     activeColorSpace = displayColorSpace;
                     activeMode = detected;
@@ -491,20 +511,80 @@ namespace omtplugin
                 audio.format = OBS.audio_format.AUDIO_FORMAT_FLOAT_PLANAR;
 
                 DateTime lastPicture = DateTime.Now;
+                // Once a second: what the receive worker costs and whether pictures are being lost. The budget is
+                // one frame time (16.7 ms at 60 fps) for receive + decode + the copy into OBS; longer, and the
+                // source drops frames under load.
+                var statsClock = System.Diagnostics.Stopwatch.StartNew();
+                long statsAtMs = 0, statsFrames = 0;
+                double statsFrameMs = 0;
+                ulong statsSeen = 0, statsBytes = 0, statsDiscarded = 0;
+                int statsWidth = 0, statsHeight = 0, statsFpsN = 0, statsFpsD = 1;
+                double statsRecvMs = 0, statsObsMs = 0;
                 while (threadRunning)
                 {
                     IntPtr r = hxReceiver;
                     if (r == IntPtr.Zero) break;
-                    if (NativeOmthx.ReceiverVideo(r, 100, out NativeOmthx.VideoFormat vf, out bool premultiplied, out IntPtr pixels, out long ts) == 1)
+                    var frameClock = System.Diagnostics.Stopwatch.StartNew();
+                    var recvClock = System.Diagnostics.Stopwatch.StartNew();
+                    int gotWidth = 0, gotHeight = 0, gotFpsN = 0, gotFpsD = 1;
+                    double recvMs = 0;
+                    bool got = false;
+                    if (hxNv12)
                     {
+                        // The decoder's own NV12: OBS uploads it as an NV12 texture, so nothing is converted here.
+                        if (NativeOmthx.ReceiverVideoNv12(r, 100, out NativeOmthx.VideoFormat nv, out IntPtr y,
+                                out IntPtr uv, out int nstride, out long nts) == 1)
+                        {
+                            recvMs = recvClock.Elapsed.TotalMilliseconds;
+                            frame.format = OBS.video_format.VIDEO_FORMAT_NV12;
+                            frame.width = (uint)nv.Width;
+                            frame.height = (uint)nv.Height;
+                            frame.timestamp = (ulong)nts * 100;
+                            frame.data[0] = y;
+                            frame.data[1] = uv;
+                            frame.linesize[0] = (uint)nstride;
+                            frame.linesize[1] = (uint)nstride;
+                            frame.full_range = 1;  // the decoder's picture is full-range BT.709
+                            var obsClock = System.Diagnostics.Stopwatch.StartNew();
+                            OBS.obs_source_output_video(this.source, ref frame);
+                            statsObsMs += obsClock.Elapsed.TotalMilliseconds;
+                            got = true;
+                            gotWidth = nv.Width;
+                            gotHeight = nv.Height;
+                            gotFpsN = nv.FpsN;
+                            gotFpsD = nv.FpsD;
+                        }
+                    }
+                    else if (NativeOmthx.ReceiverVideo(r, 100, out NativeOmthx.VideoFormat vf, out bool premultiplied,
+                                 out IntPtr pixels, out long ts) == 1)
+                    {
+                        recvMs = recvClock.Elapsed.TotalMilliseconds;
                         if (premultiplied) Utils.Unpremultiply(pixels, vf.Width * 4, vf.Width, vf.Height);
+                        frame.format = OBS.video_format.VIDEO_FORMAT_BGRA;  // set here: a mode switch can change it
                         frame.width = (uint)vf.Width;
                         frame.height = (uint)vf.Height;
                         frame.timestamp = (ulong)ts * 100;
                         frame.data[0] = pixels;
                         frame.linesize[0] = (uint)vf.Width * 4;
+                        var obsClock = System.Diagnostics.Stopwatch.StartNew();
                         OBS.obs_source_output_video(this.source, ref frame);
+                        statsObsMs += obsClock.Elapsed.TotalMilliseconds;
+                        got = true;
+                        gotWidth = vf.Width;
+                        gotHeight = vf.Height;
+                        gotFpsN = vf.FpsN;
+                        gotFpsD = vf.FpsD;
+                    }
+                    if (got)
+                    {
                         lastPicture = DateTime.Now;
+                        statsFrameMs += frameClock.Elapsed.TotalMilliseconds;
+                        statsRecvMs += recvMs;
+                        statsFrames++;
+                        statsWidth = gotWidth;
+                        statsHeight = gotHeight;
+                        statsFpsN = gotFpsN;
+                        statsFpsD = gotFpsD;
                         // The sender now sends Full: it shows here too, but the Full receiver has its settings.
                         if (NativeOmthx.ReceiverMode(r) == NativeOmthx.ModeFull)
                         {
@@ -532,6 +612,34 @@ namespace omtplugin
                             OBS.obs_source_output_audio(this.source, ref audio);
                         }
                     }
+                    if (statsClock.ElapsedMilliseconds - statsAtMs >= 1000)
+                    {
+                        double secs = (statsClock.ElapsedMilliseconds - statsAtMs) / 1000.0;
+                        statsAtMs = statsClock.ElapsedMilliseconds;
+                        if (NativeOmthx.ReceiverGetCounters(r, out NativeOmthx.ReceiverCounters c))
+                        {
+                            int n = statsFpsN > 0 ? statsFpsN : 60;
+                            int d = statsFpsD > 0 ? statsFpsD : 1;
+                            Log.Write(string.Format(
+                                "stats {0}x{1} {2:F1} fps {3:F1} Mbps  decode {4:F1} ms  worker {5:F1} ms/frame  " +
+                                "recv {6:F1} obs {7:F1}  discarded +{8} (total {9})  budget {10:F1} ms  {11}",
+                                statsWidth, statsHeight, (c.FramesReceived - statsSeen) / secs,
+                                (c.BytesReceived - statsBytes) * 8.0 / secs / 1e6, c.DecodeMs,
+                                statsFrames > 0 ? statsFrameMs / statsFrames : 0.0,
+                                statsFrames > 0 ? statsRecvMs / statsFrames : 0.0,
+                                statsFrames > 0 ? statsObsMs / statsFrames : 0.0,
+                                c.FramesDiscarded - statsDiscarded, c.FramesDiscarded, 1000.0 * d / n,
+                                NativeOmthx.ReceiverDecoder(r)),
+                                "OMTSource");
+                            statsSeen = c.FramesReceived;
+                            statsBytes = c.BytesReceived;
+                            statsDiscarded = c.FramesDiscarded;
+                        }
+                        statsFrames = 0;
+                        statsFrameMs = 0;
+                        statsRecvMs = 0;
+                        statsObsMs = 0;
+                    }
                 }
                 OMTLogging.Write("HX ThreadExited", "OMTSource");
             }
@@ -552,8 +660,11 @@ namespace omtplugin
 
         protected override void DisposeInternal()
         {
+            Log.Write("destroy: begin", "OMTSource");
             StopThread();
+            Log.Write("destroy: worker done", "OMTSource");
             CloseReceivers();
+            Log.Write("destroy: receivers closed", "OMTSource");
             if (tempData != IntPtr.Zero)
             {
                 Marshal.FreeHGlobal(tempData);

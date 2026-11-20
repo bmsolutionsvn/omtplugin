@@ -63,6 +63,9 @@ namespace omtplugin
         public static bool ObsModuleLoad()
         {
             LoadLibraries();
+            Log.Write("module load: plugin " + typeof(UnmanagedExports).Assembly.GetName().Version +
+                ", " + DllFingerprint("omthx.dll") + ", " + DllFingerprint("libomt.dll") +
+                ", " + DllFingerprint("libvmx.dll"), "OMTModule");
             receive = new OBSReceive();
             receive.Register();
             OBSOutput.Register();
@@ -71,9 +74,26 @@ namespace omtplugin
             return true;
         }
 
+        // Build identity of a native DLL beside the plugin, for the log: a mixed install shows here.
+        private static string DllFingerprint(string name)
+        {
+            try
+            {
+                string path = Path.Combine(NativeOmthx.ModuleDirectory(), name);
+                if (!File.Exists(path)) return name + " missing";
+                FileInfo f = new FileInfo(path);
+                return string.Format("{0} {1:yyyy-MM-dd HH:mm} {2:N0} B", name, f.LastWriteTime, f.Length);
+            }
+            catch (Exception)
+            {
+                return name + " ?";
+            }
+        }
+
         [UnmanagedCallersOnly(EntryPoint = "obs_module_unload")]
         public static void ObsModuleUnload()
         {
+            Log.Write("module unload: begin", "OMTModule");
             try
             {
                 OMTDiscovery.GetInstance().Dispose();
@@ -82,6 +102,7 @@ namespace omtplugin
             {
                 OMTLogging.Write(ex.ToString(), "ObsModuleUnload");
             }
+            Log.Write("module unload: done", "OMTModule");
         }
 
         [UnmanagedCallersOnly(EntryPoint = "obs_module_set_pointer")]

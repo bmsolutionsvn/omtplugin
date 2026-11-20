@@ -113,6 +113,14 @@ namespace omtplugin
             out int premultiplied, out IntPtr bgra, out long timestamp);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr omthx_c_receiver_open_nv12([MarshalAs(UnmanagedType.LPUTF8Str)] string address,
+            int preview);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int omthx_c_receiver_video_nv12(IntPtr receiver, int timeoutMs, out VideoFormat format,
+            out IntPtr y, out IntPtr uv, out int stride, out long timestamp);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         private static extern int omthx_c_receiver_audio(IntPtr receiver, int timeoutMs, out IntPtr planar,
             out int sampleRate, out int channels, out int samplesPerChannel, out long timestamp);
 
@@ -127,6 +135,41 @@ namespace omtplugin
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         private static extern int omthx_c_receiver_mode(IntPtr receiver);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct ReceiverCounters
+        {
+            public int Mode;
+            public int Codec;
+            public ulong FramesReceived;
+            public ulong FramesDiscarded;
+            public ulong BytesReceived;
+            public double DecodeMs;
+        }
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int omthx_c_receiver_get_counters(IntPtr receiver, out ReceiverCounters counters);
+
+        public static bool ReceiverGetCounters(IntPtr receiver, out ReceiverCounters counters) =>
+            omthx_c_receiver_get_counters(receiver, out counters) != 0;
+
+        // The folder this plugin's DLLs live in. AppContext.BaseDirectory is the host exe's folder for a
+        // NativeAOT plugin, so it cannot be used to find the sidecar DLLs.
+        public static string ModuleDirectory()
+        {
+            try
+            {
+                IntPtr module = GetModuleHandleW("omtplugin.dll");
+                var path = new System.Text.StringBuilder(1024);
+                if (module != IntPtr.Zero && GetModuleFileNameW(module, path, path.Capacity) > 0)
+                {
+                    string? dir = Path.GetDirectoryName(path.ToString());
+                    if (dir != null) return dir;
+                }
+            }
+            catch (Exception) { }
+            return AppContext.BaseDirectory;
+        }
 
         public static string Error()
         {
@@ -176,6 +219,42 @@ namespace omtplugin
 
         public static IntPtr ReceiverOpen(string address, bool preview = false) =>
             omthx_c_receiver_open(address, preview ? 1 : 0);
+
+        // The decoder's own NV12 picture: no colour conversion and a third of the bytes to copy into OBS.
+        public static IntPtr ReceiverOpenNv12(string address, bool preview = false) =>
+            omthx_c_receiver_open_nv12(address, preview ? 1 : 0);
+
+        public static int ReceiverVideoNv12(IntPtr receiver, int timeoutMs, out VideoFormat format, out IntPtr y,
+            out IntPtr uv, out int stride, out long timestamp) =>
+            omthx_c_receiver_video_nv12(receiver, timeoutMs, out format, out y, out uv, out stride, out timestamp);
+
+        // One probe for the mode and whether the source carries alpha. known is false when nothing answered (the
+        // caller then reads it as plain OMT, and must not assume a pixel layout either).
+        public static bool ProbeSource(string address, int timeoutMs, out int mode, out bool alpha)
+        {
+            mode = ModeFull;
+            alpha = false;
+            try
+            {
+                foreach (string own in ownSenders.Values)
+                {
+                    if (string.Equals(own, address, StringComparison.OrdinalIgnoreCase))
+                    {
+                        mode = ModeHx;
+                        return false;  // known sender without a probe: alpha unknown, so keep BGRA
+                    }
+                }
+                if (omthx_c_probe(address, timeoutMs, out VideoFormat format, out mode, out _) == 1)
+                {
+                    alpha = format.Alpha != 0;
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return false;
+        }
 
         // What the selected source sends. A source that does not answer in time is treated as plain OMT,
         // the path that has always worked without the native library.
