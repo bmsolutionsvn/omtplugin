@@ -105,7 +105,6 @@ namespace omtplugin
         private IntPtr tempData = IntPtr.Zero;
         private IntPtr hxSender = IntPtr.Zero;
         private NativeOmthx.VideoFormat hxFormat;
-        private int hxFps = 60;
         private int mode = NativeOmthx.ModeFull;
         private int codec = NativeOmthx.CodecHevc;
         private OMTQuality quality = OMTQuality.Default;
@@ -498,7 +497,6 @@ namespace omtplugin
                 // Alpha rides in BGRA only; the other formats have no channel to carry it.
                 Alpha = (alpha && sourceFormat == OBS.video_format.VIDEO_FORMAT_BGRA) ? 1 : 0,
             };
-            hxFps = Math.Max(1, (int)Math.Round(rate));
             hxSender = NativeOmthx.SenderOpen(name, NativeOmthx.ModeHx, NativeOmthx.QualityMedium, codec);
             if (hxSender == IntPtr.Zero)
             {
