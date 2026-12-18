@@ -106,7 +106,6 @@ namespace omtplugin
         private IntPtr hxSender = IntPtr.Zero;
         private NativeOmthx.VideoFormat hxFormat;
         private int hxFps = 60;
-        private int hxKeyframeCountdown = 0;
         private int mode = NativeOmthx.ModeFull;
         private int codec = NativeOmthx.CodecHevc;
         private OMTQuality quality = OMTQuality.Default;
@@ -507,7 +506,6 @@ namespace omtplugin
                 return false;
             }
             NativeOmthx.SenderKeyframe(hxSender);
-            hxKeyframeCountdown = hxFps * 2;
             OMTLogging.Write("OMT HX output: " + videoFrame.Width + "x" + videoFrame.Height + " " + rate + " fps " +
                              (codec == NativeOmthx.CodecH264 ? "H.264" : "HEVC") +
                              (hxFormat.Alpha != 0 ? " + alpha" : ""), "OMTOutput");
@@ -540,12 +538,7 @@ namespace omtplugin
             {
                 OMTLogging.Write("OMT HX encode failed: " + NativeOmthx.Error(), "OMTOutput");
             }
-            // A receiver that joins mid-stream waits for a keyframe; two seconds is the most it waits.
-            if (--hxKeyframeCountdown <= 0)
-            {
-                NativeOmthx.SenderKeyframe(hxSender);
-                hxKeyframeCountdown = hxFps * 2;
-            }
+            // No periodic keyframe here: a joining receiver asks omthx for one, which sends it at once.
         }
 
         public void ProcessVideo(ref OBS.video_data frame)
