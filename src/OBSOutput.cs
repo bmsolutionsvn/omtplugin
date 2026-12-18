@@ -95,6 +95,7 @@ namespace omtplugin
         private OMTMediaFrame audioFrame;
         private static OBS.obs_fontend_event_cb eventCallback;
         private object lockSync = new object();
+        private float[] stereo = new float[0];  // ProcessAudio's copy of two planes OBS keeps apart
 
         private static IntPtr mainInstance;
 
@@ -583,22 +584,44 @@ namespace omtplugin
             {
                 if (frames.data[0] != IntPtr.Zero)
                 {
-                    if (hxSender != IntPtr.Zero)
+                    int n = (int)frames.frames;
+                    IntPtr left = frames.data[0];
+                    IntPtr right = frames.data[1] != IntPtr.Zero ? frames.data[1] : left;  // mono: both sides
+                    // Both senders read the two channels as one block. OBS's own mix keeps its planes back to back,
+                    // but nothing promises it: copy them together whenever the right plane is not where the left ends.
+                    GCHandle pin = default(GCHandle);
+                    IntPtr planar = left;
+                    if (right != left + n * 4)
                     {
-                        NativeOmthx.SenderAudio(hxSender, frames.data[0], audioFrame.SampleRate, 2,
-                            (int)frames.frames, (long)frames.timestamp / 100);
-                        return;
+                        if (stereo.Length < 2 * n) stereo = new float[2 * n];
+                        Marshal.Copy(left, stereo, 0, n);
+                        Marshal.Copy(right, stereo, n, n);
+                        pin = GCHandle.Alloc(stereo, GCHandleType.Pinned);
+                        planar = pin.AddrOfPinnedObject();
                     }
-                    audioFrame.Data = frames.data[0];
-                    audioFrame.Timestamp = (Int64)frames.timestamp / 100;
-                    audioFrame.SamplesPerChannel = (int)frames.frames;
-                    audioFrame.DataLength = audioFrame.SamplesPerChannel * 4 * 2;
-                    lock (lockSync)
+                    try
                     {
-                        if (send != null)
+                        if (hxSender != IntPtr.Zero)
                         {
-                            send.Send(audioFrame);
+                            NativeOmthx.SenderAudio(hxSender, planar, audioFrame.SampleRate, 2, n,
+                                (long)frames.timestamp / 100);
+                            return;
                         }
+                        audioFrame.Data = planar;
+                        audioFrame.Timestamp = (Int64)frames.timestamp / 100;
+                        audioFrame.SamplesPerChannel = n;
+                        audioFrame.DataLength = n * 4 * 2;
+                        lock (lockSync)
+                        {
+                            if (send != null)
+                            {
+                                send.Send(audioFrame);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (pin.IsAllocated) pin.Free();
                     }
                 }
             }
